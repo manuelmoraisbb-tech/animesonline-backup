@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-backup_v2.py - BACKUP v2 do teu site animesonline.cloud
-So biblioteca padrao. Funciona com v1 (Dooplay) + v2 (AnimeQ) + qualquer CDN.
+backup_v2.py - v2.1 com RESUME / CHECKPOINT
+- Guarda backup.json + progresso.json a cada anime / a cada 20 episodios
+- Se morrer / timeout / net cair, o proximo run continua de onde parou
+- So biblioteca padrao
 
-  python backup_v2.py local v2.zip -o backup.json
-  python backup_v2.py local ./paginas/ -o backup.json
-  python backup_v2.py site -o backup.json
-  python backup_v2.py site --max-paginas 0 -o backup.json   # 0 = ate acabar
-  python backup_v2.py ver backup.json
-  python backup_v2.py links backup.json -o links.csv
+  python3 backup_v2.py site -o backup.json --checkpoint progresso.json
+  python3 backup_v2.py site -o backup.json --no-resume
+  python3 backup_v2.py ver backup.json
+  python3 backup_v2.py links backup.json -o links.csv
+  python3 backup_v2.py local v2.zip -o backup.json
 """
 import argparse, email, gzip, html, json, re, sys, time, zipfile
 from email import policy
@@ -23,18 +24,13 @@ BASE = "https://animesonline.cloud"
 UA = ("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
 
-# ---------- VIDEO UNIVERSAL ----------
-# pega TUDO: mp4, m3u8, mpd, webm, mkv, mov, flv - com ou sem query string
 RE_MEDIA = re.compile(
     r"https?://[^\s\"'<>\\()]+?\.(?:mp4|m3u8|mpd|webm|mkv|mov|flv)"
     r"(?:\?[^\s\"'<>\\()]*)?", re.I)
-# jwplayer / players embrulhados
 RE_JW = re.compile(r"https?://animesonline\.cloud/jwplayer\?source=([^&\s\"'<>]+)", re.I)
-# iframe / embed generico
 RE_IFRAME = re.compile(r'<iframe[^>]+src=["\']([^"\']+)', re.I)
 RE_SOURCE = re.compile(r'<source[^>]+src=["\']([^"\']+)', re.I)
 RE_VIDEO_SRC = re.compile(r'<video[^>]+src=["\']([^"\']+)', re.I)
-# qualquer data-* que pareca URL de video
 RE_DATA_URL = re.compile(r'data-(?:server|src|url|video|file)[^=]*=["\'](https?://[^"\']+)', re.I)
 RE_CR = re.compile(r"https?://(?:www\.)?crunchyroll\.com[^\s\"'<>\\()]+", re.I)
 RE_EP = re.compile(r"(?:epis[oó]dio|episode|ep\.?)[\s:#-]*(\d+(?:\.\d+)?)", re.I)
@@ -61,45 +57,33 @@ def tipo_video(u):
     return "outro"
 
 def extrair_todos_videos(t):
-    """Retorna lista dedup de {tipo, cdn, url, origem} - QUALQUER CDN"""
     t2 = limpar(t)
-    achados = []  # (url, origem)
-    # 1. jwplayer - desembrulha e guarda os 2: o player e o mp4 dentro
+    achados = []
     for m in RE_JW.finditer(t2):
         achados.append((limpa_url(m.group(0)), "jwplayer"))
         achados.append((limpa_url(unquote(m.group(1))), "jwplayer-interno"))
-    # 2. <source src> e <video src> - AnimeQ v2
     for m in RE_SOURCE.finditer(t2): achados.append((limpa_url(m.group(1)), "source-tag"))
     for m in RE_VIDEO_SRC.finditer(t2): achados.append((limpa_url(m.group(1)), "video-tag"))
-    # 3. <iframe src>
     for m in RE_IFRAME.finditer(t2):
         u = limpa_url(m.group(1))
         if u.startswith("http") and "cloudflare" not in u.lower() and "google.com/recaptcha" not in u.lower():
             achados.append((u, "iframe"))
-    # 4. data-server / data-src etc
     for m in RE_DATA_URL.finditer(t2): achados.append((limpa_url(m.group(1)), "data-attr"))
-    # 5. Qualquer URL de media solta no HTML / JS
     for m in RE_MEDIA.finditer(t2): achados.append((limpa_url(m.group(0)), "media-solta"))
-
-    # dedup + limpa lixo
     vistos, out = set(), []
     for url, origem in achados:
         if not url.startswith("http"): continue
         low = url.lower()
-        # ignora imagens, css, js, thumbs
         if low.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".css", ".js", ".svg")): continue
         if "cloudflare" in low or "recaptcha" in low or "googletagmanager" in low: continue
-        # normaliza para dedup (tira nocache)
         chave = url.split("?nocache")[0].split("&nocache")[0]
         if chave in vistos: continue
         vistos.add(chave)
         out.append({"tipo": tipo_video(url), "cdn": cdn_de(url), "url": url, "origem": origem})
-    # ordena: mp4/m3u8 primeiro, depois resto
     ordem = {"mp4": 0, "m3u8": 1, "mpd": 2, "webm": 3, "mkv": 4, "jwplayer": 5, "embed": 6}
     out.sort(key=lambda x: ordem.get(x["tipo"], 9))
     return out
 
-# ---------- HTTP ----------
 def pedir(url):
     req = Request(url, headers={"User-Agent": UA, "Accept": "text/html,application/xhtml+xml"})
     try:
@@ -117,7 +101,6 @@ def baixar(url):
     if s >= 400: raise Exception(f"HTTP {s} em {url}")
     return t
 
-# ---------- ler MHTML ----------
 def texto_de_bytes(raw):
     if raw[:300].lstrip().startswith(b"From:") and b"MIME-Version" in raw[:2000]:
         out = []
@@ -156,19 +139,15 @@ def detectar_audio(texto, url, nome):
     if "dual" in hay or "dublado e legendado" in hay: return "dual"
     return ""
 
-# ---------- parsing generos / info ----------
 def extrair_generos(t):
     gens = []
-    # 1. tags AnimeQ: <ul class="...animeq-hero-tags"><li><a>Nome</a>
     for m in re.finditer(r'animeq-hero-tags.*?</ul>', t, re.I | re.S):
         for g in re.findall(r'<a[^>]*>([^<]+)</a>', m.group(0)):
             g = sem_tags(g)
             if g and g not in gens: gens.append(g)
-    # 2. links /genero/ /genre/ /tag/ /categoria/
     for m in re.finditer(r'href=["\']https?://[^"\']+/(?:genero|genre|tag|categoria|category)/[^"\']+["\'][^>]*>([^<]+)</a>', t, re.I):
         g = sem_tags(m.group(1))
         if g and g not in gens and len(g) < 40: gens.append(g)
-    # 3. <span class="genre"> / .genres
     for m in re.finditer(r'class=["\'][^"\']*(?:genre|genero)[^"\']*["\'][^>]*>([^<]+)<', t, re.I):
         g = sem_tags(m.group(1))
         if g and g not in gens: gens.append(g)
@@ -177,31 +156,25 @@ def extrair_generos(t):
 def extrair_info(t):
     info = {}
     texto = sem_tags(t)
-    # Ano
     m = re.search(r"Ano de Lan[çc]amento:\s*(\d{4})", texto, re.I)
     if m: info["ano"] = m.group(1)
     else:
         m = re.search(r"\b(19|20)\d{2}\b", texto)
         if m: info["ano"] = m.group(0)
-    # Status
-    for pat, label in [(r"Status:\s*([^\n|]+)", "status"), (r"Em exibi[çc][aã]o", "status"), (r"Conclu[íi]do", "status")]:
+    for pat in [r"Status:\s*([^\n|]+)", r"Em exibi[çc][aã]o", r"Conclu[íi]do"]:
         m = re.search(pat, texto, re.I)
         if m:
             info["status"] = sem_tags(m.group(1) if m.lastindex else m.group(0))[:40]
             break
-    # Tipo: TV / Filme / OVA / ONA / Especial
     for palavra in ["TV", "Filme", "Movie", "OVA", "ONA", "Especial", "Special"]:
         if re.search(rf"\b{palavra}\b", texto, re.I):
             info["tipo_detectado"] = palavra; break
-    # Avaliacao / nota
     m = re.search(r"(?:Nota|Rating|Pontua[çc][aã]o)[:\s]*([0-9][.,][0-9]|[0-9]/10)", texto, re.I)
     if m: info["avaliacao"] = m.group(1)
-    # Temporada
     m = re.search(r"Temporada[:\s]*([^\n|]+)", texto, re.I)
     if m: info["temporada"] = sem_tags(m.group(1))[:30]
     return info
 
-# ---------- parsing episodios ----------
 class ParserEps(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True); self.eps=[]; self._a=None
@@ -239,23 +212,13 @@ def parse_anime(t, origem):
     eps = sorted(p.eps, key=lambda e: (e["episodio"] is None, e["episodio"] or 0))
     for e in eps: e.update({"imagem":"", "data":"", "crunchyroll":"", "videos":[], "mp4":None, "player":None})
     info = extrair_info(t)
-    return {"nome": nome,
-            "slug": urlparse(url).path.strip("/").rsplit("/",1)[-1],
-            "tipo": info.get("tipo_detectado", "TV"),
-            "audio": detectar_audio(t, url, tt),
-            "ano": info.get("ano", ""),
-            "status": info.get("status", ""),
-            "temporada": info.get("temporada", ""),
-            "avaliacao": info.get("avaliacao", ""),
-            "url": url,
-            "poster": meta(t, "og:image"),
-            "descricao": sinopse,
-            "generos": extrair_generos(t),
-            "tags": extrair_generos(t),
-            "info": info,
-            "detalhado": True,
-            "links_externos": {"crunchyroll": crunchyroll_em(t), "oficial": ""},
-            "episodios": eps}
+    return {"nome": nome, "slug": urlparse(url).path.strip("/").rsplit("/",1)[-1],
+            "tipo": info.get("tipo_detectado", "TV"), "audio": detectar_audio(t, url, tt),
+            "ano": info.get("ano", ""), "status": info.get("status", ""),
+            "temporada": info.get("temporada", ""), "avaliacao": info.get("avaliacao", ""),
+            "url": url, "poster": meta(t, "og:image"), "descricao": sinopse,
+            "generos": extrair_generos(t), "tags": extrair_generos(t), "info": info, "detalhado": True,
+            "links_externos": {"crunchyroll": crunchyroll_em(t), "oficial": ""}, "episodios": eps}
 
 def parse_episodio(t, origem):
     url = url_original(t) or origem
@@ -267,7 +230,6 @@ def parse_episodio(t, origem):
     videos = extrair_todos_videos(t)
     mp4 = next((v["url"] for v in videos if v["tipo"] == "mp4"), None)
     player = next((v["url"] for v in videos if v["tipo"] in ("jwplayer", "embed")), None)
-    # nome do episodio completo: "Episodio 02 - De-me Mais um Dia" vem de data-post-episode
     m2 = re.search(r'data-post-episode=["\']([^"\']+)', t)
     nome_ep = m2.group(1) if m2 else tt
     return nome_anime, {"episodio": n, "nome": nome_ep, "url": url,
@@ -289,7 +251,6 @@ def juntar(animes, nome_anime, ep):
     ja={e["url"]:e for e in animes[chave]["episodios"]}
     if ep["url"] in ja:
         antigo = ja[ep["url"]]
-        # funde videos sem duplicar
         urls_vistos = {v["url"] for v in antigo.get("videos", [])}
         for v in ep.get("videos", []):
             if v["url"] not in urls_vistos: antigo["videos"].append(v)
@@ -300,22 +261,57 @@ def juntar(animes, nome_anime, ep):
     else:
         animes[chave]["episodios"].append(ep)
 
-# ---------- deteccao de proxima pagina ----------
 def tem_proxima(t, pagina_atual):
-    """True se ainda houver botao de proxima pagina"""
     low = t.lower()
-    # 1. <link rel="next">
     if 'rel="next"' in low or "rel='next'" in low: return True
-    # 2. class next / pagination
     if re.search(r'class=["\'][^"\']*\bnext\b', low): return True
-    # 3. texto "Proxima" / "Next" / "›" / "→" num <a>
     if re.search(r'<a[^>]+>(?:\s*(?:pr[óo]xima|next|seguinte)\s*|[^<]*›[^<]*|[^<]*→[^<]*)</a>', t, re.I): return True
-    # 4. /anime/page/{N+1} linkado na pagina
-    prox = f"/anime/page/{pagina_atual+1}"
-    if prox in t: return True
+    if f"/anime/page/{pagina_atual+1}" in t: return True
     return False
 
-# ---------- modo LOCAL ----------
+# ---------- SALVAR + CHECKPOINT v2.1 ----------
+def salvar(animes, saida):
+    lista=sorted(animes.values(), key=lambda x: x["nome"].lower())
+    for an in lista: an["episodios"].sort(key=lambda e: (e["episodio"] is None, e["episodio"] or 0))
+    db={"site":BASE,"backup_em":time.strftime("%Y-%m-%d %H:%M:%S"),
+        "total_animes":len(lista),
+        "total_episodios":sum(len(x["episodios"]) for x in lista),
+        "total_videos":sum(len(e.get("videos",[])) for x in lista for e in x["episodios"]),
+        "animes":lista}
+    tmp = Path(str(saida)+".tmp")
+    tmp.write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(saida)
+    print(f"BACKUP guardado em {saida}: {db['total_animes']} animes, {db['total_episodios']} eps, {db['total_videos']} videos")
+
+def carregar_checkpoint(caminho_checkpoint, caminho_backup):
+    prog = {"pagina": 1, "animes_feitos": [], "eps_feitos": [], "catalogo_terminado": False}
+    animes = {}
+    if Path(caminho_checkpoint).exists():
+        try:
+            prog.update(json.loads(Path(caminho_checkpoint).read_text(encoding="utf-8")))
+            print(f"[resume] progresso.json: pagina={prog['pagina']} animes={len(prog['animes_feitos'])} eps={len(prog['eps_feitos'])} catalogo={prog['catalogo_terminado']}")
+        except Exception as e:
+            print(f"[resume] progresso corrompido, a recomecar: {e}")
+    if Path(caminho_backup).exists():
+        try:
+            db = json.loads(Path(caminho_backup).read_text(encoding="utf-8"))
+            for an in db.get("animes", []):
+                animes[an["url"]] = an
+            print(f"[resume] backup.json carregado: {len(animes)} animes ja guardados")
+        except Exception as e:
+            print(f"[resume] backup.json corrompido, a recomecar: {e}")
+    return animes, prog
+
+def salvar_checkpoint(animes, prog, caminho_backup, caminho_checkpoint):
+    salvar(animes, caminho_backup)
+    prog["animes_feitos"] = sorted(set(prog["animes_feitos"]))[-2000:]
+    prog["eps_feitos"] = sorted(set(prog["eps_feitos"]))[-20000:]
+    prog["atualizado_em"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    tmp = Path(str(caminho_checkpoint)+".tmp")
+    tmp.write_text(json.dumps(prog, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(caminho_checkpoint)
+
+# ---------- LOCAL ----------
 def cmd_local(a):
     entradas=[]
     for src in a.entradas:
@@ -345,97 +341,100 @@ def cmd_local(a):
                     if e["url"] in por: e.update({k:v for k,v in por[e["url"]].items() if v})
                 old.update({k:v for k,v in an.items() if v or k=="episodios"}); animes[an["url"]]=old
             else: animes[an["url"]]=an
-            print(f"  anime: {an['nome']} ({len(an['episodios'])} eps) generos={an['generos'][:3]} audio={an['audio']}")
-        elif "/anime" in url:
-            # pagina de lista - extrai slugs para o backup saber que existem
-            for m in re.finditer(r'href=["\'](https?://animesonline\.cloud/anime/[^"\']+)', texto):
-                u = m.group(1).split("#")[0].split("?")[0].rstrip("/")
-                if "/page/" in u or "/feed" in u: continue
-                slug = u.rsplit("/",1)[-1]
-                if slug and slug not in [x["slug"] for x in animes.values()]:
-                    print(f"  lista: achou anime {slug} (so na lista, sem pagina detalhada)")
+            print(f"  anime: {an['nome']} ({len(an['episodios'])} eps)")
     salvar(animes, a.o)
 
-# ---------- modo SITE ----------
+# ---------- SITE COM RESUME ----------
 def cmd_site(a):
-    animes={}
-    # Fase 1: varrer o catalogo pagina por pagina ate nao haver proxima
-    pagina = 1
-    vistos_pagina = set()
-    print(f"Backup do catalogo {BASE}/anime ...")
-    while True:
-        if a.max_paginas and pagina > a.max_paginas: break
-        url_lista = BASE+"/anime" if pagina == 1 else f"{BASE}/anime/page/{pagina}"
-        try:
-            t = baixar(url_lista)
-        except Exception as e:
-            print(f"  [erro] lista pag {pagina}: {e}"); break
-        # extrai animes da lista
-        slugs=set()
-        for m in re.finditer(r'href=["\'](https?://animesonline\.cloud/anime/[^"\']+)', t):
-            u = m.group(1).split("#")[0].split("?")[0].rstrip("/")
-            if "/page/" in u or "/feed" in u: continue
-            slugs.add(u)
-        slugs = sorted(slugs - vistos_pagina)
-        print(f"  lista pag {pagina}: {len(slugs)} animes novos")
-        if not slugs and pagina > 1:
-            print("  lista vazia - fim do catalogo"); break
-        vistos_pagina.update(slugs)
-        # Fase 2: detalhe de cada anime da pagina
-        for u in slugs:
+    checkpoint = a.checkpoint
+    if getattr(a, "no_resume", False):
+        animes, prog = {}, {"pagina": 1, "animes_feitos": [], "eps_feitos": [], "catalogo_terminado": False}
+        print("[resume] --no-resume: a comecar do zero")
+    else:
+        animes, prog = carregar_checkpoint(checkpoint, a.o)
+    animes_feitos = set(prog.get("animes_feitos", []))
+    eps_feitos = set(prog.get("eps_feitos", []))
+    pagina = int(prog.get("pagina", 1))
+    catalogo_terminado = prog.get("catalogo_terminado", False)
+    vistos_pagina = set(animes_feitos)
+    print(f"Backup do catalogo {BASE}/anime ... resume na pag {pagina}")
+
+    if not catalogo_terminado:
+        while True:
+            if a.max_paginas and pagina > a.max_paginas: break
+            url_lista = BASE+"/anime" if pagina == 1 else f"{BASE}/anime/page/{pagina}"
             try:
-                ta = baixar(u); time.sleep(a.delay)
-                an = parse_anime(ta, u)
-                if an["url"] in animes:
-                    old=animes[an["url"]]; por={e["url"]:e for e in old["episodios"]}
-                    for e in an["episodios"]:
-                        if e["url"] in por: e.update({k:v for k,v in por[e["url"]].items() if v})
-                    old.update({k:v for k,v in an.items() if v or k=="episodios"})
-                else: animes[an["url"]]=an
-                print(f"    {an['nome']} ({len(an['episodios'])} eps) {an['audio']} {an['generos'][:2]}")
+                t = baixar(url_lista)
             except Exception as e:
-                print(f"    [erro] {u}: {e}")
-        salvar(animes, a.o)
-        # Fase 3: ainda ha proxima?
-        if not tem_proxima(t, pagina):
-            print(f"  Sem botao proxima na pag {pagina} - fim do catalogo")
-            break
-        pagina += 1
-        time.sleep(a.delay)
-    # Fase 4: videos dos episodios (so os que ainda nao tem video)
-    print(f"\nFase videos: a abrir episodios...")
+                print(f"  [erro] lista pag {pagina}: {e}"); break
+            slugs=set()
+            for m in re.finditer(r'href=["\'](https?://animesonline\.cloud/anime/[^"\']+)', t):
+                u = m.group(1).split("#")[0].split("?")[0].rstrip("/")
+                if "/page/" in u or "/feed" in u: continue
+                slugs.add(u)
+            slugs = sorted(slugs - vistos_pagina)
+            print(f"  lista pag {pagina}: {len(slugs)} animes novos")
+            if not slugs and pagina > 1:
+                print("  lista vazia - fim do catalogo"); catalogo_terminado = True; break
+            vistos_pagina.update(slugs)
+            for u in slugs:
+                if u in animes_feitos: continue
+                try:
+                    ta = baixar(u); time.sleep(a.delay)
+                    an = parse_anime(ta, u)
+                    if an["url"] in animes:
+                        old=animes[an["url"]]; por={e["url"]:e for e in old["episodios"]}
+                        for e in an["episodios"]:
+                            if e["url"] in por: e.update({k:v for k,v in por[e["url"]].items() if v})
+                        old.update({k:v for k,v in an.items() if v or k=="episodios"})
+                    else: animes[an["url"]]=an
+                    animes_feitos.add(u)
+                    print(f"    {an['nome']} ({len(an['episodios'])} eps)")
+                except Exception as e:
+                    print(f"    [erro] {u}: {e}")
+                prog.update({"pagina": pagina, "animes_feitos": list(animes_feitos), "eps_feitos": list(eps_feitos), "catalogo_terminado": False})
+                salvar_checkpoint(animes, prog, a.o, checkpoint)
+            prog.update({"pagina": pagina, "animes_feitos": list(animes_feitos), "eps_feitos": list(eps_feitos), "catalogo_terminado": False})
+            salvar_checkpoint(animes, prog, a.o, checkpoint)
+            if not tem_proxima(t, pagina):
+                print(f"  Sem botao proxima na pag {pagina} - fim do catalogo"); catalogo_terminado = True; break
+            pagina += 1
+            time.sleep(a.delay)
+    else:
+        print("[resume] catalogo ja estava terminado, a saltar para videos")
+    prog.update({"pagina": pagina, "catalogo_terminado": catalogo_terminado, "animes_feitos": list(animes_feitos), "eps_feitos": list(eps_feitos)})
+    salvar_checkpoint(animes, prog, a.o, checkpoint)
+
+    print(f"\nFase videos: a abrir episodios (saltando {len(eps_feitos)} ja feitos)...")
     for an in list(animes.values()):
         for e in an["episodios"]:
-            if e.get("videos"): continue
+            if e.get("videos") or e["url"] in eps_feitos: continue
             try:
                 te = baixar(e["url"]); time.sleep(a.delay)
                 _, ep2 = parse_episodio(te, e["url"])
                 e["videos"]=ep2["videos"]; e["mp4"]=ep2["mp4"]; e["player"]=ep2["player"]
+                eps_feitos.add(e["url"])
                 if ep2["videos"]: print(f"  {an['nome']} ep {e['episodio']}: {len(ep2['videos'])} video(s)")
             except Exception as ex:
                 print(f"  [erro ep] {e['url']}: {ex}")
-        salvar(animes, a.o)
-    salvar(animes, a.o)
+            if len(eps_feitos) % 20 == 0:
+                prog.update({"pagina": pagina, "catalogo_terminado": catalogo_terminado, "animes_feitos": list(animes_feitos), "eps_feitos": list(eps_feitos)})
+                salvar_checkpoint(animes, prog, a.o, checkpoint)
+        prog.update({"pagina": pagina, "catalogo_terminado": catalogo_terminado, "animes_feitos": list(animes_feitos), "eps_feitos": list(eps_feitos)})
+        salvar_checkpoint(animes, prog, a.o, checkpoint)
 
-def salvar(animes, saida):
-    lista=sorted(animes.values(), key=lambda x: x["nome"].lower())
-    for an in lista: an["episodios"].sort(key=lambda e: (e["episodio"] is None, e["episodio"] or 0))
-    db={"site":BASE,"backup_em":time.strftime("%Y-%m-%d %H:%M:%S"),
-        "total_animes":len(lista),
-        "total_episodios":sum(len(x["episodios"]) for x in lista),
-        "total_videos":sum(len(e.get("videos",[])) for x in lista for e in x["episodios"]),
-        "animes":lista}
-    Path(saida).write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\nBACKUP guardado em {saida}: {db['total_animes']} animes, {db['total_episodios']} eps, {db['total_videos']} videos")
+    prog.update({"pagina": pagina, "catalogo_terminado": True, "animes_feitos": [], "eps_feitos": []})
+    salvar_checkpoint(animes, prog, a.o, checkpoint)
+    print("\n[done] Backup completo, checkpoint limpo")
 
 def cmd_ver(a):
     db=json.loads(Path(a.ficheiro).read_text(encoding="utf-8"))
     print(f"Site: {db.get('site')} | Backup: {db.get('backup_em')}")
     print(f"Animes: {db.get('total_animes')} | Eps: {db.get('total_episodios')} | Videos: {db.get('total_videos')}\n")
     for an in db["animes"]:
-        print(f"- {an['nome']} | {an.get('audio')} | {an.get('ano')} | {an.get('status')} | generos={an.get('generos')} | {len(an['episodios'])} eps | Crunchyroll={an.get('links_externos',{}).get('crunchyroll') or '-'}")
+        print(f"- {an['nome']} | {an.get('audio')} | {an.get('ano')} | {an.get('status')} | {len(an['episodios'])} eps")
         for e in an["episodios"][:2]:
-            print(f"    ep {e['episodio']}: {len(e.get('videos',[]))} video(s) -> {[v['cdn']+':'+v['tipo'] for v in e.get('videos',[])]}")
+            print(f"    ep {e['episodio']}: {len(e.get('videos',[]))} video(s)")
 
 def cmd_links(a):
     db=json.loads(Path(a.ficheiro).read_text(encoding="utf-8"))
@@ -450,16 +449,19 @@ def cmd_links(a):
     print(f"CSV guardado em {a.o} ({len(linhas)-1} linhas)")
 
 def main():
-    ap=argparse.ArgumentParser(description="Backup v2 - universal, catalogo completo")
+    ap=argparse.ArgumentParser(description="Backup v2.1 - resume com checkpoint")
     sub=ap.add_subparsers(dest="cmd", required=True)
-    s=sub.add_parser("local", help="Backup de MHTML/HTML/zip guardados")
-    s.add_argument("entradas", nargs="+"); s.add_argument("-o", default="backup.json"); s.set_defaults(f=cmd_local)
-    s=sub.add_parser("site", help="Backup do site: catalogo todo ate acabar a proxima")
-    s.add_argument("--max-paginas", type=int, default=0, help="0 = ate nao haver proxima")
-    s.add_argument("--delay", type=float, default=1.0)
-    s.add_argument("-o", default="backup.json"); s.set_defaults(f=cmd_site)
-    s=sub.add_parser("ver", help="Ver resumo"); s.add_argument("ficheiro"); s.set_defaults(f=cmd_ver)
-    s=sub.add_parser("links", help="Backup -> CSV"); s.add_argument("ficheiro"); s.add_argument("-o", default="links.csv"); s.set_defaults(f=cmd_links)
+    s=sub.add_parser("local"); s.add_argument("entradas", nargs="+"); s.add_argument("-o", default="backup.json"); s.set_defaults(f=cmd_local)
+    s=sub.add_parser("site")
+    s.add_argument("--max-paginas", type=int, default=0)
+    s.add_argument("--delay", type=float, default=0.5)
+    s.add_argument("-o", default="backup.json")
+    s.add_argument("--checkpoint", default="progresso.json")
+    s.add_argument("--no-resume", action="store_true")
+    s.add_argument("--resume", action="store_true")
+    s.set_defaults(f=cmd_site)
+    s=sub.add_parser("ver"); s.add_argument("ficheiro"); s.set_defaults(f=cmd_ver)
+    s=sub.add_parser("links"); s.add_argument("ficheiro"); s.add_argument("-o", default="links.csv"); s.set_defaults(f=cmd_links)
     a=ap.parse_args(); a.f(a)
 
 if __name__=="__main__": main()
