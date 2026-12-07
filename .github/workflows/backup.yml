@@ -1,0 +1,97 @@
+name: Backup AnimesOnline
+
+on:
+  # Corre sozinho todos os dias às 03:00 de Angola (02:00 UTC)
+  schedule:
+    - cron: '0 2 * * *'
+  # E também quando clicares no botão "Run workflow" no GitHub
+  workflow_dispatch:
+    inputs:
+      max_paginas:
+        description: 'Máx. páginas do catálogo (0 = até acabar)'
+        required: false
+        default: '0'
+      delay:
+        description: 'Pausa entre pedidos (segundos)'
+        required: false
+        default: '1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout do repo
+        uses: actions/checkout@v4
+
+      - name: Instalar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Mostrar ficheiros
+        run: |
+          ls -la
+          python3 --version
+          test -f backup_v2.py || (echo "ERRO: backup_v2.py não encontrado!" && exit 1)
+
+      - name: Correr backup completo do site
+        run: |
+          python3 backup_v2.py site \
+            --max-paginas "${{ inputs.max_paginas || '0' }}" \
+            --delay "${{ inputs.delay || '1.0' }}" \
+            -o backup.json
+        env:
+          PYTHONUNBUFFERED: "1"
+
+      - name: Ver resumo do backup
+        if: always()
+        run: |
+          if [ -f backup.json ]; then
+            echo "--- backup.json ---"
+            ls -lh backup.json
+            python3 backup_v2.py ver backup.json || true
+            python3 -c "import json; d=json.load(open('backup.json')); print(f\"Animes: {d.get('total_animes')} | Eps: {d.get('total_episodios')} | Videos: {d.get('total_videos')}\")"
+          else
+            echo "backup.json não foi criado!"
+            exit 1
+          fi
+
+      - name: Gerar links.csv
+        if: success()
+        run: |
+          python3 backup_v2.py links backup.json -o links.csv || true
+          ls -lh links.csv backup.json || true
+
+      - name: Guardar backup como Artifact (30 dias)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            backup.json
+            links.csv
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Commit do backup no repo
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # Copia com data para histórico - nunca apaga backup antigo
+          DATA=$(date -u +"%Y-%m-%d")
+          mkdir -p backups
+          cp backup.json "backups/backup-$DATA.json"
+          cp links.csv "backups/links-$DATA.csv" || true
+          git add backup.json links.csv backups/
+          if git diff --cached --quiet; then
+            echo "Sem mudanças no backup - nada para commitar"
+          else
+            git commit -m "Backup automático: $DATA [skip ci]"
+            git push
+          fi
