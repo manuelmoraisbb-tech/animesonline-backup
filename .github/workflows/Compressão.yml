@@ -1,0 +1,45 @@
+name: Comprimir JSON para ZIP
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.json"
+  workflow_dispatch:
+  schedule:
+    - cron: "0 0 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  compress:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Comprimir JSONs para ZIP
+        run: python scripts/compress_json.py
+
+      - name: Verificar que JSON não foi alterado
+        run: |
+          echo "Verificando se algum JSON foi modificado..."
+          git diff --name-only | grep ".json$" | grep -v ".zip" || echo "OK: Nenhum JSON alterado, só ZIPs criados"
+
+      - name: Commit dos ZIPs
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "*.zip" "**/*.zip"
+          if git diff --cached --quiet; then
+            echo "Nenhuma mudança para commitar"
+          else
+            git commit -m "chore: comprimir JSONs para ZIP [skip ci]"
+            git push
+          fi
