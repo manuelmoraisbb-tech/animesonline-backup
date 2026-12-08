@@ -27,18 +27,26 @@ jobs:
       - name: Comprimir JSONs para ZIP
         run: python scripts/compress_json.py
 
-      - name: Verificar que JSON não foi alterado
+      - name: Listar ZIPs criados (debug)
         run: |
-          echo "Verificando se algum JSON foi modificado..."
-          git diff --name-only | grep ".json$" | grep -v ".zip" || echo "OK: Nenhum JSON alterado, só ZIPs criados"
+          echo "Procurando ZIPs..."
+          find . -name "*.zip" -not -path "./.git/*" || true
+          ls -lh *.zip 2>/dev/null || echo "Sem ZIP na raiz"
+          ls -lh **/*.zip 2>/dev/null || true
 
       - name: Commit dos ZIPs
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add "*.zip" "**/*.zip"
+
+          # CORREÇÃO: usa git add -A em vez de git add "*.zip"
+          # git add -A nunca falha mesmo se não houver ZIPs
+          git add -A
+
+          # Verifica se há alguma coisa para commitar
           if git diff --cached --quiet; then
-            echo "Nenhuma mudança para commitar"
+            echo "Nenhuma mudança para commitar - a sair sem erro"
+            exit 0
           else
             git commit -m "chore: comprimir JSONs para ZIP [skip ci]"
             git push
